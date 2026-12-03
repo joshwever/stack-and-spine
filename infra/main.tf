@@ -2,7 +2,6 @@ locals {
   service_name      = "stack-and-spine"
   media_bucket_name = "stack-and-spine-media-${var.project_number}"
   image_url         = "${var.region}-docker.pkg.dev/${var.project_id}/${local.service_name}/${local.service_name}:${var.image_tag}"
-  iap_service_agent = "service-${var.project_number}@gcp-sa-iap.iam.gserviceaccount.com"
 
   enabled_apis = toset([
     "aiplatform.googleapis.com",
@@ -12,7 +11,7 @@ locals {
     "eventarc.googleapis.com",
     "firestore.googleapis.com",
     "iamcredentials.googleapis.com",
-    "iap.googleapis.com",
+    "identitytoolkit.googleapis.com",
     "pubsub.googleapis.com",
     "run.googleapis.com",
     "secretmanager.googleapis.com",
@@ -109,15 +108,25 @@ resource "google_secret_manager_secret_iam_member" "runtime_tmdb_accessor" {
   member    = "serviceAccount:${google_service_account.cloud_run_runtime.email}"
 }
 
-# 7. Serverless Compute: Cloud Run Service with Native IAP Enabled
+# Grant Identity Platform / Firebase Auth Admin for keyless HttpOnly session cookie verification
+resource "google_project_iam_member" "runtime_firebase_auth_admin" {
+  project = var.project_id
+  role    = "roles/firebaseauth.admin"
+  member  = "serviceAccount:${google_service_account.cloud_run_runtime.email}"
+}
+
+# 7. Serverless Compute: Cloud Run Service Protected by Google Cloud Identity Platform
 resource "google_cloud_run_v2_service" "app" {
-  project     = var.project_id
-  name        = local.service_name
-  location    = var.region
-  iap_enabled = true
+  project  = var.project_id
+  name     = local.service_name
+  location = var.region
 
   template {
     service_account = google_service_account.cloud_run_runtime.email
+
+    scaling {
+      max_instance_count = 3
+    }
 
     containers {
       image = local.image_url
@@ -125,6 +134,18 @@ resource "google_cloud_run_v2_service" "app" {
       env {
         name  = "STACKANDSPINE_STORAGE"
         value = "firestore"
+      }
+      env {
+        name  = "STACKANDSPINE_AUTH_MODE"
+        value = "identity-platform"
+      }
+      env {
+        name  = "STACKANDSPINE_AI_SCAN_DAILY_LIMIT"
+        value = "15"
+      }
+      env {
+        name  = "STACKANDSPINE_ADMIN_USERS"
+        value = var.admin_users
       }
       env {
         name  = "GOOGLE_CLOUD_PROJECT"
@@ -152,27 +173,19 @@ resource "google_cloud_run_v2_service" "app" {
 
   depends_on = [
     google_project_service.apis["run.googleapis.com"],
-    google_project_service.apis["iap.googleapis.com"],
+    google_project_service.apis["identitytoolkit.googleapis.com"],
+    google_project_iam_member.runtime_firebase_auth_admin,
     google_secret_manager_secret_iam_member.runtime_tmdb_accessor,
   ]
 }
 
-# Allow the Google-managed IAP Service Agent to invoke the private Cloud Run service
-resource "google_cloud_run_v2_service_iam_member" "iap_invoker" {
+# Allow public HTTPS traffic to reach /login (SessionAuthFilter enforces Identity Platform cookies)
+resource "google_cloud_run_v2_service_iam_member" "public_invoker" {
   project  = var.project_id
   location = var.region
   name     = google_cloud_run_v2_service.app.name
   role     = "roles/run.invoker"
-  member   = "serviceAccount:${local.iap_service_agent}"
-}
-
-# Grant ONLY the authorized user access through Identity-Aware Proxy
-resource "google_iap_web_cloud_run_service_iam_member" "authorized_user" {
-  project                = var.project_id
-  location               = var.region
-  cloud_run_service_name = google_cloud_run_v2_service.app.name
-  role                   = "roles/iap.httpsResourceAccessor"
-  member                 = "user:${var.authorized_user_email}"
+  member   = "allUsers"
 }
 
 # 8. Phase 6 — Event-Driven AI Enrichment (GCS -> Eventarc -> Private Worker -> Vertex AI Gemini)
@@ -208,6 +221,10 @@ resource "google_cloud_run_v2_service" "enricher" {
 
   template {
     service_account = google_service_account.cloud_run_runtime.email
+
+    scaling {
+      max_instance_count = 2
+    }
 
     containers {
       image = local.image_url

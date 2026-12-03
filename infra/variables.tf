@@ -22,8 +22,8 @@ variable "firestore_location" {
   default     = "nam5"
 }
 
-variable "authorized_user_email" {
-  description = "Google Account email granted IAP access to Stack and Spine"
+variable "admin_users" {
+  description = "Comma-separated list of admin email addresses exempt from the daily AI Scan quota"
   type        = string
   default     = "joshwever@gmail.com"
 }
