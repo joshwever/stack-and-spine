@@ -137,8 +137,38 @@
                           class="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-slate-100"></textarea>
             </div>
 
-            <div class="pt-2 border-t border-slate-800">
-                <p class="text-xs text-slate-400 mb-2">Custom Attributes (Pages, Resolution, Region, etc.)</p>
+            <div class="relative pt-2 border-t border-slate-800" data-attr-help-container>
+                <div class="flex items-center justify-between gap-2 mb-2">
+                    <p class="text-xs text-slate-400">Custom Attributes (Pages, Resolution, Region, etc.)</p>
+                    <button type="button"
+                            onclick="toggleAttributesHelp(this)"
+                            aria-expanded="false"
+                            aria-label="Show suggested attributes for this media type"
+                            title="Show suggested attributes for this media type"
+                            class="h-4 w-4 shrink-0 rounded-full bg-slate-800 hover:bg-indigo-600 border border-slate-700 hover:border-indigo-500 text-[10px] font-bold text-slate-300 hover:text-white inline-flex items-center justify-center transition cursor-pointer">
+                        ?
+                    </button>
+                </div>
+                <div data-attr-help-popover
+                     role="dialog"
+                     aria-label="Suggested attributes"
+                     class="hidden absolute left-0 right-0 bottom-full mb-2 z-30">
+                    <div class="p-3 rounded-lg bg-slate-950 border border-slate-700 shadow-2xl shadow-black/70 text-xs text-slate-200 leading-relaxed max-h-64 overflow-y-auto">
+                        <div class="flex items-center justify-between gap-2 pb-1.5 mb-2 border-b border-slate-800">
+                            <span data-attr-help-title class="font-semibold text-indigo-300">Suggested Attributes</span>
+                            <button type="button"
+                                    onclick="closeAttributesHelp(this)"
+                                    aria-label="Close attribute help"
+                                    class="text-slate-400 hover:text-white text-sm leading-none px-1 cursor-pointer">
+                                &times;
+                            </button>
+                        </div>
+                        <ul data-attr-help-list class="space-y-1 text-[11px]"></ul>
+                        <p class="mt-2 pt-2 border-t border-slate-800 text-[10px] text-slate-400">
+                            Add any <code class="text-slate-300">Key</code> and <code class="text-slate-300">Value</code> pair. You can add more anytime via Edit.
+                        </p>
+                    </div>
+                </div>
                 <div class="grid grid-cols-2 gap-2 mb-2">
                     <input type="text" name="attrKey1" placeholder="e.g., Resolution"
                            class="rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-xs text-slate-100">
