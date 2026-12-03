@@ -16,7 +16,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
@@ -38,7 +40,8 @@ import org.springframework.stereotype.Repository;
 public class FirestoreMediaRepository implements MediaRepository {
 
     private static final Logger log = LoggerFactory.getLogger(FirestoreMediaRepository.class);
-    private static final Duration CACHE_TTL = Duration.ofSeconds(60);
+    private static final Duration SOFT_CACHE_TTL = Duration.ofMinutes(2);
+    private static final Duration HARD_CACHE_TTL = Duration.ofMinutes(15);
 
     private record CachedCatalog(List<MediaItem> items, Instant loadedAt) {}
 
@@ -49,6 +52,7 @@ public class FirestoreMediaRepository implements MediaRepository {
 
     private final ConcurrentMap<String, CachedCatalog> cacheByUser = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Object> locksByUser = new ConcurrentHashMap<>();
+    private final Set<String> refreshInFlight = ConcurrentHashMap.newKeySet();
 
     public FirestoreMediaRepository(
             Firestore firestore,
@@ -65,35 +69,86 @@ public class FirestoreMediaRepository implements MediaRepository {
     public List<MediaItem> findAll(String userKey) {
         String key = UserIdentityResolver.normalizeUserKey(userKey);
         CachedCatalog cached = cacheByUser.get(key);
-        if (cached != null && Duration.between(cached.loadedAt(), Instant.now()).compareTo(CACHE_TTL) < 0) {
-            return cached.items();
+        if (cached != null) {
+            Duration age = Duration.between(cached.loadedAt(), Instant.now());
+            if (age.compareTo(SOFT_CACHE_TTL) < 0) {
+                return cached.items();
+            }
+            if (age.compareTo(HARD_CACHE_TTL) < 0) {
+                triggerBackgroundRefresh(key);
+                return cached.items();
+            }
         }
-        Object userLock = locksByUser.computeIfAbsent(key, k -> new Object());
+        return refreshUserCache(key);
+    }
+
+    private void triggerBackgroundRefresh(String normalizedUserKey) {
+        if (refreshInFlight.add(normalizedUserKey)) {
+            CompletableFuture.runAsync(() -> {
+                try {
+                    refreshUserCache(normalizedUserKey);
+                } catch (Exception e) {
+                    log.warn("Background Firestore cache refresh failed for user '{}': {}",
+                            normalizedUserKey, e.getMessage());
+                } finally {
+                    refreshInFlight.remove(normalizedUserKey);
+                }
+            });
+        }
+    }
+
+    private List<MediaItem> refreshUserCache(String normalizedUserKey) {
+        Object userLock = locksByUser.computeIfAbsent(normalizedUserKey, k -> new Object());
         synchronized (userLock) {
-            cached = cacheByUser.get(key);
-            if (cached != null && Duration.between(cached.loadedAt(), Instant.now()).compareTo(CACHE_TTL) < 0) {
+            CachedCatalog cached = cacheByUser.get(normalizedUserKey);
+            if (cached != null && Duration.between(cached.loadedAt(), Instant.now()).compareTo(SOFT_CACHE_TTL) < 0) {
                 return cached.items();
             }
             try {
-                List<QueryDocumentSnapshot> docs = userCollection(key).get().get().getDocuments();
+                List<QueryDocumentSnapshot> docs = userCollection(normalizedUserKey).get().get().getDocuments();
                 List<MediaItem> loaded = docs.stream()
                         .map(this::fromDocument)
                         .sorted(Comparator.comparing(MediaItem::getTitle, String.CASE_INSENSITIVE_ORDER))
                         .toList();
-                cacheByUser.put(key, new CachedCatalog(loaded, Instant.now()));
-                log.info("Refreshed Firestore read-through cache for user '{}' ({} items)", key, loaded.size());
+                cacheByUser.put(normalizedUserKey, new CachedCatalog(loaded, Instant.now()));
+                log.info("Refreshed Firestore read-through cache for user '{}' ({} items)", normalizedUserKey, loaded.size());
                 return loaded;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                throw new IllegalStateException("Interrupted while querying Firestore for user " + key, e);
+                throw new IllegalStateException("Interrupted while querying Firestore for user " + normalizedUserKey, e);
             } catch (ExecutionException e) {
-                throw new IllegalStateException("Failed to query Firestore catalog for user " + key, e);
+                throw new IllegalStateException("Failed to query Firestore catalog for user " + normalizedUserKey, e);
             }
         }
     }
 
-    private void invalidateUserCache(String normalizedUserKey) {
-        cacheByUser.remove(normalizedUserKey);
+    private void upsertCachedItem(String normalizedUserKey, MediaItem savedItem) {
+        cacheByUser.computeIfPresent(normalizedUserKey, (k, existing) -> {
+            List<MediaItem> updated = new java.util.ArrayList<>(existing.items().size() + 1);
+            boolean replaced = false;
+            for (MediaItem current : existing.items()) {
+                if (savedItem.getId().equals(current.getId())) {
+                    updated.add(savedItem);
+                    replaced = true;
+                } else {
+                    updated.add(current);
+                }
+            }
+            if (!replaced) {
+                updated.add(savedItem);
+            }
+            updated.sort(Comparator.comparing(MediaItem::getTitle, String.CASE_INSENSITIVE_ORDER));
+            return new CachedCatalog(List.copyOf(updated), existing.loadedAt());
+        });
+    }
+
+    private void removeCachedItem(String normalizedUserKey, String itemId) {
+        cacheByUser.computeIfPresent(normalizedUserKey, (k, existing) -> {
+            List<MediaItem> updated = existing.items().stream()
+                    .filter(item -> !itemId.equals(item.getId()))
+                    .toList();
+            return new CachedCatalog(updated, existing.loadedAt());
+        });
     }
 
     @Override
@@ -114,6 +169,15 @@ public class FirestoreMediaRepository implements MediaRepository {
     @Override
     public Optional<MediaItem> findById(String userKey, String id) {
         String key = UserIdentityResolver.normalizeUserKey(userKey);
+        CachedCatalog cached = cacheByUser.get(key);
+        if (cached != null && Duration.between(cached.loadedAt(), Instant.now()).compareTo(HARD_CACHE_TTL) < 0) {
+            Optional<MediaItem> fromCache = cached.items().stream()
+                    .filter(item -> id.equals(item.getId()))
+                    .findFirst();
+            if (fromCache.isPresent()) {
+                return fromCache;
+            }
+        }
         try {
             DocumentSnapshot doc = userCollection(key).document(id).get().get();
             if (!doc.exists()) {
@@ -139,7 +203,7 @@ public class FirestoreMediaRepository implements MediaRepository {
         }
         try {
             userCollection(key).document(item.getId()).set(toDocumentMap(item)).get();
-            invalidateUserCache(key);
+            upsertCachedItem(key, item);
             return item;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -154,7 +218,7 @@ public class FirestoreMediaRepository implements MediaRepository {
         String key = UserIdentityResolver.normalizeUserKey(userKey);
         try {
             userCollection(key).document(id).delete().get();
-            invalidateUserCache(key);
+            removeCachedItem(key, id);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while deleting Firestore document " + id, e);

@@ -74,9 +74,7 @@ public class CatalogController {
                 : filteredItems.subList(fromIndex, toIndex);
         enrichCoverUrls(pageItems);
 
-        List<MediaItem> allItems = mediaRepository.findAll(userKey);
-        String authenticatedUser = userIdentityResolver.resolveAuthenticatedDisplayUser(request);
-        String authSource = userIdentityResolver.resolveAuthSource(request);
+        boolean isHtmx = "true".equalsIgnoreCase(hxRequest);
 
         model.addAttribute("items", pageItems);
         model.addAttribute("currentPage", currentPage);
@@ -86,18 +84,25 @@ public class CatalogController {
         model.addAttribute("showingTo", toIndex);
         model.addAttribute("selectedType", mediaType);
         model.addAttribute("query", query == null ? "" : query);
+        model.addAttribute("gcsEnabled", coverStorageService.isEnabled());
+
+        if (isHtmx) {
+            return "fragments/catalog-grid :: grid";
+        }
+
+        List<MediaItem> allItems = mediaRepository.findAll(userKey);
+        String authenticatedUser = userIdentityResolver.resolveAuthenticatedDisplayUser(request);
+        String authSource = userIdentityResolver.resolveAuthSource(request);
+
         model.addAttribute("scanned", Boolean.TRUE.equals(scanned));
         model.addAttribute("quotaExceeded", Boolean.TRUE.equals(quotaExceeded));
         model.addAttribute("aiScanDailyLimit", aiScanQuotaService.getDailyLimit());
-        if (!"true".equalsIgnoreCase(hxRequest)) {
-            model.addAttribute("aiScanQuota", aiScanQuotaService.getStatus(userKey));
-        }
+        model.addAttribute("aiScanQuota", aiScanQuotaService.getStatus(userKey));
         model.addAttribute("mediaTypes", MediaType.values());
         model.addAttribute("storageBackend", mediaRepository.storageBackendName());
         model.addAttribute("authenticatedUser", authenticatedUser);
         model.addAttribute("authSource", authSource);
         model.addAttribute("identityPlatformSession", "Identity Platform".equals(authSource));
-        model.addAttribute("gcsEnabled", coverStorageService.isEnabled());
         model.addAttribute("tmdbConfigured", metadataLookupService.isTmdbConfigured());
         model.addAttribute("totalCount", allItems.size());
         model.addAttribute("bookCount", allItems.stream().filter(i -> i.getMediaType() == MediaType.BOOK).count());
@@ -106,9 +111,6 @@ public class CatalogController {
         model.addAttribute("dvdCount", allItems.stream().filter(i -> i.getMediaType() == MediaType.DVD).count());
         model.addAttribute("newItem", new MediaItem());
 
-        if ("true".equalsIgnoreCase(hxRequest)) {
-            return "fragments/catalog-grid :: grid";
-        }
         return "index";
     }
 
@@ -325,11 +327,22 @@ public class CatalogController {
     }
 
     private void enrichCoverUrls(List<MediaItem> items) {
+        Map<String, String> signedUrls = Map.of();
+        if (coverStorageService.isEnabled()) {
+            List<String> gcsPaths = items.stream()
+                    .map(MediaItem::getCoverObjectPath)
+                    .filter(p -> p != null && !p.isBlank())
+                    .distinct()
+                    .toList();
+            if (!gcsPaths.isEmpty()) {
+                signedUrls = coverStorageService.generateSignedReadUrls(gcsPaths);
+            }
+        }
         for (MediaItem item : items) {
             if (coverStorageService.isEnabled()
                     && item.getCoverObjectPath() != null
                     && !item.getCoverObjectPath().isBlank()) {
-                item.setCoverImageUrl(coverStorageService.generateSignedReadUrl(item.getCoverObjectPath()));
+                item.setCoverImageUrl(signedUrls.get(item.getCoverObjectPath()));
             } else if (item.getMediaType() == MediaType.BOOK || item.getMediaType() == MediaType.EBOOK) {
                 item.setCoverImageUrl(coverStorageService.openLibraryCoverUrl(item.getIdentifierCode()));
             }

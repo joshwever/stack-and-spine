@@ -19,11 +19,20 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import javax.imageio.ImageIO;
 import org.slf4j.Logger;
@@ -42,6 +51,12 @@ public class CoverStorageService {
     private static final Logger log = LoggerFactory.getLogger(CoverStorageService.class);
     private static final Set<String> ALLOWED_CONTENT_TYPES = Set.of(
             "image/jpeg", "image/png", "image/webp", "image/gif");
+    private static final Duration SIGNED_URL_CACHE_TTL = Duration.ofMinutes(10);
+
+    private record CachedSignedUrl(String url, Instant expiresAt) {}
+
+    private final ConcurrentMap<String, CachedSignedUrl> signedUrlCache = new ConcurrentHashMap<>();
+    private final ExecutorService signExecutor = Executors.newVirtualThreadPerTaskExecutor();
 
     private final String projectId;
     private final String bucketName;
@@ -410,11 +425,17 @@ public class CoverStorageService {
 
     /**
      * Generates a 15-minute V4 Signed GET URL for a private GCS object without using
-     * any static private key file (delegates signing to IAM Credentials API signBlob).
+     * any static private key file (delegates signing to IAM Credentials API signBlob),
+     * caching the signed URL in memory for 10 minutes to avoid redundant IAM calls.
      */
     public String generateSignedReadUrl(String objectPath) {
         if (!gcsEnabled || objectPath == null || objectPath.isBlank()) {
             return null;
+        }
+        Instant now = Instant.now();
+        CachedSignedUrl cached = signedUrlCache.get(objectPath);
+        if (cached != null && now.isBefore(cached.expiresAt())) {
+            return cached.url();
         }
         try {
             BlobInfo blobInfo = BlobInfo.newBuilder(BlobId.of(bucketName, objectPath)).build();
@@ -425,11 +446,46 @@ public class CoverStorageService {
                     TimeUnit.MINUTES,
                     Storage.SignUrlOption.withV4Signature(),
                     Storage.SignUrlOption.signWith(signer));
-            return signedUrl.toString();
+            String url = signedUrl.toString();
+            signedUrlCache.put(objectPath, new CachedSignedUrl(url, now.plus(SIGNED_URL_CACHE_TTL)));
+            return url;
         } catch (Exception e) {
             log.warn("Could not generate V4 Signed URL for gs://{}/{}: {}", bucketName, objectPath, e.getMessage());
             return null;
         }
+    }
+
+    /**
+     * Batch-resolves V4 Signed URLs for multiple GCS object paths, returning cached URLs
+     * immediately and signing any uncached paths concurrently on virtual threads.
+     */
+    public Map<String, String> generateSignedReadUrls(Collection<String> objectPaths) {
+        if (!gcsEnabled || objectPaths == null || objectPaths.isEmpty()) {
+            return Map.of();
+        }
+        Instant now = Instant.now();
+        Map<String, String> resolved = new HashMap<>();
+        Map<String, CompletableFuture<String>> pending = new HashMap<>();
+
+        for (String path : objectPaths) {
+            if (path == null || path.isBlank() || resolved.containsKey(path) || pending.containsKey(path)) {
+                continue;
+            }
+            CachedSignedUrl cached = signedUrlCache.get(path);
+            if (cached != null && now.isBefore(cached.expiresAt())) {
+                resolved.put(path, cached.url());
+            } else {
+                pending.put(path, CompletableFuture.supplyAsync(() -> generateSignedReadUrl(path), signExecutor));
+            }
+        }
+
+        pending.forEach((path, future) -> {
+            String url = future.join();
+            if (url != null) {
+                resolved.put(path, url);
+            }
+        });
+        return resolved;
     }
 
     private Storage getStorage() {
